@@ -1,0 +1,507 @@
+Awesome brief — here’s a clean, production-ready Peso (₱) money system for Roblox with leaderstats, a minimalist GUI, and Cmdr admin commands to add/remove money. It’s organized, resilient (DataStore with retries), and split into Script / LocalScript / ModuleScript as appropriate.
+
+
+---
+
+1) Folder & file layout
+
+Create these objects and scripts (exact names matter):
+
+ReplicatedStorage
+
+📁 Shared
+
+📄 CurrencyConfig — ModuleScript
+
+
+📁 Cmdr (drop the Cmdr model/package here if you haven’t already)
+
+📁 Remotes (empty for now, not required for this setup)
+
+
+ServerScriptService
+
+📄 CurrencyService — Script
+
+📄 CurrencyAPI — ModuleScript
+
+📄 AdminConfig — ModuleScript
+
+📄 CmdrLoader — Script
+
+📁 CmdrCommands
+
+📄 AddPeso — ModuleScript
+
+📄 RemovePeso — ModuleScript
+
+
+
+StarterGui
+
+🖼️ MoneyDisplay — ScreenGui
+
+🏷️ PesoLabel — TextLabel
+
+📄 MoneyGuiController — LocalScript
+
+
+
+> Tip (Studio): enable Game Settings → Security → Allow HTTP requests (if your Cmdr needs it) and Enable Studio Access to API Services for DataStore testing.
+
+
+
+
+---
+
+2) Code
+
+ReplicatedStorage/Shared/CurrencyConfig (ModuleScript)
+
+-- CurrencyConfig
+local CurrencyConfig = {
+    NAME = "Peso",
+    SYMBOL = "₱",
+    DATASTORE_NAME = "Currency_Peso_v1",
+    STARTING_BALANCE = 0,
+    SAVE_RETRY_COUNT = 6,          -- exponential backoff on save
+    SAVE_RETRY_BASE_DELAY = 0.5,   -- seconds
+    MIN_BALANCE = 0,
+    MAX_BALANCE = 9e9              -- hard cap to avoid overflow
+}
+
+return CurrencyConfig
+
+
+---
+
+ServerScriptService/AdminConfig (ModuleScript)
+
+-- AdminConfig
+-- Put your admin UserIds here (not usernames). You can add Group-based checks if you prefer.
+local AdminConfig = {}
+
+AdminConfig.USER_IDS = {
+    12345678, -- replace with your UserId(s)
+    -- 23456789,
+}
+
+function AdminConfig.isAdmin(player)
+    for _, id in ipairs(AdminConfig.USER_IDS) do
+        if player.UserId == id then
+            return true
+        end
+    end
+    -- Example group-based admin (optional):
+    -- return player:IsInGroup(GROUP_ID) and player:GetRankInGroup(GROUP_ID) >= RANK_NUMBER
+    return false
+end
+
+return AdminConfig
+
+
+---
+
+ServerScriptService/CurrencyAPI (ModuleScript)
+
+-- CurrencyAPI
+-- Centralized, server-only money API used by services and commands.
+local Players = game:GetService("Players")
+local CurrencyConfig = require(game.ReplicatedStorage.Shared.CurrencyConfig)
+
+local CurrencyAPI = {}
+
+local function clampAmount(value)
+    value = math.floor(tonumber(value) or 0)
+    if value > CurrencyConfig.MAX_BALANCE then return CurrencyConfig.MAX_BALANCE end
+    if value < CurrencyConfig.MIN_BALANCE then return CurrencyConfig.MIN_BALANCE end
+    return value
+end
+
+local function getLeaderstatValue(player)
+    local leaderstats = player:FindFirstChild("leaderstats")
+    if not leaderstats then return nil end
+    local peso = leaderstats:FindFirstChild(CurrencyConfig.NAME)
+    return peso
+end
+
+function CurrencyAPI.Get(player)
+    local stat = getLeaderstatValue(player)
+    return stat and stat.Value or nil
+end
+
+function CurrencyAPI.Set(player, amount)
+    local stat = getLeaderstatValue(player)
+    if stat then
+        stat.Value = clampAmount(amount)
+        return true, stat.Value
+    end
+    return false, "No leaderstat"
+end
+
+function CurrencyAPI.Add(player, delta)
+    local stat = getLeaderstatValue(player)
+    if stat then
+        local new = clampAmount(stat.Value + math.floor(delta))
+        stat.Value = new
+        return true, new
+    end
+    return false, "No leaderstat"
+end
+
+function CurrencyAPI.Remove(player, delta)
+    local stat = getLeaderstatValue(player)
+    if stat then
+        local new = clampAmount(stat.Value - math.floor(delta))
+        stat.Value = new
+        return true, new
+    end
+    return false, "No leaderstat"
+end
+
+-- Helper for multi-target (Cmdr supports multiple players)
+function CurrencyAPI.BulkAdjust(playersArray, delta)
+    local results = {}
+    for _, plr in ipairs(playersArray) do
+        local ok, new = CurrencyAPI.Add(plr, delta)
+        table.insert(results, { player = plr, success = ok, balance = new })
+    end
+    return results
+end
+
+return CurrencyAPI
+
+
+---
+
+ServerScriptService/CurrencyService (Script)
+
+-- CurrencyService
+-- Handles DataStore persistence + leaderstats creation.
+local Players = game:GetService("Players")
+local DataStoreService = game:GetService("DataStoreService")
+
+local CurrencyConfig = require(game.ReplicatedStorage.Shared.CurrencyConfig)
+
+local store = DataStoreService:GetDataStore(CurrencyConfig.DATASTORE_NAME)
+
+local function retry(fn)
+    local tries = 0
+    local maxTries = CurrencyConfig.SAVE_RETRY_COUNT
+    local baseDelay = CurrencyConfig.SAVE_RETRY_BASE_DELAY
+
+    while true do
+        local ok, result = pcall(fn)
+        if ok then return true, result end
+        tries += 1
+        if tries >= maxTries then
+            warn(("[CurrencyService] DataStore failed after %d tries: %s"):format(tries, tostring(result)))
+            return false, result
+        end
+        task.wait(baseDelay * 2 ^ (tries - 1))
+    end
+end
+
+local function loadBalance(userId)
+    local ok, data = retry(function()
+        return store:GetAsync("u:" .. userId)
+    end)
+    if ok and typeof(data) == "number" then
+        return math.clamp(math.floor(data), CurrencyConfig.MIN_BALANCE, CurrencyConfig.MAX_BALANCE)
+    end
+    return CurrencyConfig.STARTING_BALANCE
+end
+
+local function saveBalance(userId, amount)
+    amount = math.clamp(math.floor(amount), CurrencyConfig.MIN_BALANCE, CurrencyConfig.MAX_BALANCE)
+    return retry(function()
+        return store:UpdateAsync("u:" .. userId, function()
+            return amount
+        end)
+    end)
+end
+
+local playerBalances = {} -- server cache for quick access on leave/close
+
+Players.PlayerAdded:Connect(function(player)
+    -- Create leaderstats
+    local leaderstats = Instance.new("Folder")
+    leaderstats.Name = "leaderstats"
+    leaderstats.Parent = player
+
+    local currency = Instance.new("IntValue")
+    currency.Name = CurrencyConfig.NAME
+    currency.Value = loadBalance(player.UserId)
+    currency.Parent = leaderstats
+
+    playerBalances[player] = currency.Value
+
+    -- persist on change (throttled)
+    local saving = false
+    currency.Changed:Connect(function()
+        playerBalances[player] = currency.Value
+        if saving then return end
+        saving = true
+        task.delay(1, function()
+            saveBalance(player.UserId, currency.Value)
+            saving = false
+        end)
+    end)
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+    local amount = playerBalances[player]
+    if amount ~= nil then
+        saveBalance(player.UserId, amount)
+    end
+    playerBalances[player] = nil
+end)
+
+game:BindToClose(function()
+    -- Save everyone on shutdown
+    for _, player in ipairs(Players:GetPlayers()) do
+        local amount = playerBalances[player]
+        if amount ~= nil then
+            saveBalance(player.UserId, amount)
+        end
+    end
+end)
+
+
+---
+
+StarterGui/MoneyDisplay/PesoLabel (TextLabel) — suggested properties
+
+Set these in the Properties panel (or tweak in code if you prefer):
+
+Text = ₱0
+
+FontFace = GothamSemibold (or your preferred)
+
+TextScaled = true
+
+BackgroundTransparency = 0.25
+
+Size = {0, 220}, {0, 48}
+
+Position = {0, 12}, {0, 12}
+
+TextColor3 = white
+
+TextXAlignment = Right
+
+
+
+---
+
+StarterGui/MoneyDisplay/MoneyGuiController (LocalScript)
+
+-- MoneyGuiController (LocalScript)
+local Players = game:GetService("Players")
+local player = Players.LocalPlayer
+local CurrencyConfig = require(game.ReplicatedStorage.Shared.CurrencyConfig)
+
+local label = script.Parent:WaitForChild("PesoLabel")
+
+local function formatWithCommas(n)
+    local int = math.floor(tonumber(n) or 0)
+    local s = tostring(int)
+    local sign = ""
+    if s:sub(1,1) == "-" then
+        sign = "-"
+        s = s:sub(2)
+    end
+    local formatted = s:reverse():gsub("(%d%d%d)","%1,"):reverse():gsub("^,","")
+    return sign .. formatted
+end
+
+local function updateText(val)
+    label.Text = string.format("%s%s", CurrencyConfig.SYMBOL, formatWithCommas(val or 0))
+end
+
+task.spawn(function()
+    local leaderstats = player:WaitForChild("leaderstats")
+    local peso = leaderstats:WaitForChild(CurrencyConfig.NAME)
+
+    updateText(peso.Value)
+    peso.Changed:Connect(updateText)
+end)
+
+
+---
+
+ServerScriptService/CmdrLoader (Script)
+
+-- CmdrLoader
+-- Boots Cmdr on the server and registers our commands. Requires Cmdr in ReplicatedStorage.
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
+
+local Cmdr = require(ReplicatedStorage:WaitForChild("Cmdr"))
+
+Cmdr:RegisterDefaultCommands() -- optional: gives you a lot of built-in utilities
+
+-- Register our custom commands folder
+Cmdr:RegisterCommandsIn(ServerScriptService:WaitForChild("CmdrCommands"))
+
+> In game, open the command bar (default for Cmdr: type ; in chat or use your bound open key) to run commands.
+
+
+
+
+---
+
+ServerScriptService/CmdrCommands/AddPeso (ModuleScript)
+
+-- AddPeso
+-- Usage: addpeso <players> <amount>
+local AdminConfig = require(script.Parent.Parent.AdminConfig)
+local CurrencyAPI = require(script.Parent.Parent.CurrencyAPI)
+local CurrencyConfig = require(game.ReplicatedStorage.Shared.CurrencyConfig)
+
+return {
+    Name = "addpeso",
+    Aliases = { "givemoney", "addmoney", "add₱" },
+    Description = "Add Peso to one or more players.",
+    Group = "Admin",
+    Args = {
+        {
+            Type = "players",
+            Name = "players",
+            Description = "Target player(s)"
+        },
+        {
+            Type = "integer",
+            Name = "amount",
+            Description = "Amount of Peso to add (positive)",
+            Optional = false
+        }
+    },
+
+    Run = function(context, players, amount)
+        local caller = context.Executor
+        if not AdminConfig.isAdmin(caller) then
+            return "⚠️ You do not have permission to use this command."
+        end
+
+        if type(amount) ~= "number" or amount <= 0 then
+            return "Amount must be a positive integer."
+        end
+
+        local out = {}
+        for _, plr in ipairs(players) do
+            local ok, newBal = CurrencyAPI.Add(plr, amount)
+            if ok then
+                table.insert(out, ("%s: %s%d"):format(plr.Name, CurrencyConfig.SYMBOL, newBal))
+            else
+                table.insert(out, ("%s: failed to add"):format(plr.Name))
+            end
+        end
+        return "Added " .. CurrencyConfig.SYMBOL .. tostring(amount) .. " → " .. table.concat(out, " | ")
+    end
+}
+
+
+---
+
+ServerScriptService/CmdrCommands/RemovePeso (ModuleScript)
+
+-- RemovePeso
+-- Usage: removepeso <players> <amount>
+local AdminConfig = require(script.Parent.Parent.AdminConfig)
+local CurrencyAPI = require(script.Parent.Parent.CurrencyAPI)
+local CurrencyConfig = require(game.ReplicatedStorage.Shared.CurrencyConfig)
+
+return {
+    Name = "removepeso",
+    Aliases = { "takemoney", "remmoney", "rm₱" },
+    Description = "Remove Peso from one or more players (clamped at 0).",
+    Group = "Admin",
+    Args = {
+        {
+            Type = "players",
+            Name = "players",
+            Description = "Target player(s)"
+        },
+        {
+            Type = "integer",
+            Name = "amount",
+            Description = "Amount of Peso to remove (positive)",
+            Optional = false
+        }
+    },
+
+    Run = function(context, players, amount)
+        local caller = context.Executor
+        if not AdminConfig.isAdmin(caller) then
+            return "⚠️ You do not have permission to use this command."
+        end
+
+        if type(amount) ~= "number" or amount <= 0 then
+            return "Amount must be a positive integer."
+        end
+
+        local out = {}
+        for _, plr in ipairs(players) do
+            local ok, newBal = CurrencyAPI.Remove(plr, amount)
+            if ok then
+                table.insert(out, ("%s: %s%d"):format(plr.Name, CurrencyConfig.SYMBOL, newBal))
+            else
+                table.insert(out, ("%s: failed to remove"):format(plr.Name))
+            end
+        end
+        return "Removed " .. CurrencyConfig.SYMBOL .. tostring(amount) .. " → " .. table.concat(out, " | ")
+    end
+}
+
+
+---
+
+3) How it works (and why it’s sturdy)
+
+Leaderstats: every player gets leaderstats.Peso (IntValue), fully replicated to clients.
+
+GUI: the LocalScript listens to leaderstats.Peso.Changed and renders "₱" .. formattedNumber.
+
+DataStore: robust GetAsync/UpdateAsync with exponential backoff; saves on value change (throttled), on PlayerRemoving, and on shutdown via BindToClose.
+
+API boundary: only the server changes money (CurrencyAPI). Clients can’t set their own balance.
+
+Cmdr: two admin-only commands addpeso and removepeso that accept one or many players.
+
+Clamping: balances are clamped between 0 and 9e9 to avoid negatives/overflow.
+
+
+
+---
+
+4) Using the admin commands (Cmdr)
+
+Once in-game (and your UserId is in AdminConfig.USER_IDS):
+
+addpeso me 5000 → gives yourself ₱5,000
+
+removepeso me 250 → removes ₱250 from you
+
+addpeso all 100 → gives everyone ₱100
+
+addpeso player1,player2 10000 → targets multiple players
+
+
+
+---
+
+5) Common gotchas (and fixes)
+
+DataStore in Studio: turn on Enable Studio Access to API Services. Otherwise loads/saves will be no-ops.
+
+Cmdr not opening: make sure the Cmdr package is in ReplicatedStorage and CmdrLoader is running on the server. Also ensure you didn’t rename internal Cmdr folders.
+
+Admins not recognized: you must add numeric UserIds (not usernames) in AdminConfig.USER_IDS.
+
+
+
+---
+
+If you want, I can also add: earn/spend APIs via RemoteEvents, daily rewards, or autosave intervals + analytics hooks.
+
